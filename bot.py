@@ -39,11 +39,11 @@ INSTRUMENTS = ("BTC-USD", "ETH-USD", "SOL-USD")
 COINBASE_SPOT = "https://api.coinbase.com/v2/prices/{symbol}/spot"
 
 # Parameter sedikit, beralasan mekanik, tidak ditune ke noise 24 jam.
-MAX_NOTIONAL_FRACTION = 0.015   # posisi mikro <= 1,5% ekuitas
+MAX_NOTIONAL_FRACTION = 0.05    # v2 akselerasi: 5% ekuitas (audit lawan: gross pemenang 5-90%)
 KILL_DRAWDOWN = 0.01            # drawdown split -1% -> flat sisa split
 EMA_FAST_ALPHA = 0.5
 EMA_SLOW_ALPHA = 0.15
-MIN_MOMENTUM = 0.0005           # ambang sinyal kecil, hindari churn
+MIN_MOMENTUM = 0.0002           # v2: ambang 0,02% (backtest race fills 24, ret +0,011% @1,5%)
 MAX_HOLD_CYCLES = 2             # tutup posisi agar fills tercapai
 RISK_OFF_MINUTES = 30           # flat menjelang batas split/deadline
 
@@ -250,10 +250,36 @@ class Bot:
             return 0.0
         return (entry["fast"] - entry["slow"]) / entry["slow"]
 
+    def seed_ema_history(self):
+        """v2: seed EMA dari candle Coinbase 15m 4 jam terakhir bila sampel
+        sedikit, agar sinyal tidak menunggu konvergensi dari nol."""
+        for symbol in INSTRUMENTS:
+            entry = self.state["ema"].get(symbol)
+            if entry and int(entry.get("samples", 0)) >= 8:
+                continue
+            try:
+                end = datetime.now(timezone.utc)
+                start = end - timedelta(hours=4)
+                url = (
+                    "https://api.exchange.coinbase.com/products/"
+                    + symbol + "/candles?granularity=900&start="
+                    + start.strftime("%Y-%m-%dT%H:%M:%SZ") + "&end="
+                    + end.strftime("%Y-%m-%dT%H:%M:%SZ")
+                )
+                candles = sorted(self._request_json("GET", url))
+                for candle in candles:
+                    self.update_ema(symbol, float(candle[4]))
+                self.log("seed_ema", symbol=symbol, candles=len(candles))
+            except Exception as error:  # seed gagal bukan fatal
+                self.log("seed_ema_gagal", symbol=symbol,
+                         error=str(error)[:200])
+        self._save_state()
+
     # -- satu siklus -----------------------------------------------------------
     def run_cycle(self):
         moment = now_wib()
         current_split = split_id(moment)
+        self.seed_ema_history()
         equity = self.equity()
         positions = self.positions()
         prices = {}
