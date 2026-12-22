@@ -1,0 +1,10 @@
+# State/log bot lokal dan secret: jangan pernah commit
+bot-state.json
+bot-state.json.tmp
+bot.log
+*.log
+.env
+.env.*
+__pycache__/
+*.pyc
+output/
