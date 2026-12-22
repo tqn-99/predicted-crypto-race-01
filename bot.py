@@ -156,8 +156,16 @@ class Bot:
     def equity(self):
         account = self._unwrap(self.api_get("/v1/account"))
         if isinstance(account, dict):
-            # Bentuk live: {cash:"100000", domains:[{domain:"crypto_perp",
-            # domain_equity:"100000",...},...]} — utamakan crypto_perp.
+            # Bentuk live: domain_equity = kas saja (nilai posisi TIDAK
+            # termasuk; terbukti 22 Des 21:54 WIB: buy SOL $1.500 membuat
+            # domain_equity turun 1,5% -> kill-switch palsu). Ekuitas
+            # sebenarnya = cash + long_market_value + short_market_value.
+            if account.get("cash") is not None:
+                return (
+                    float(account["cash"])
+                    + float(account.get("long_market_value") or 0)
+                    + float(account.get("short_market_value") or 0)
+                )
             for domain in account.get("domains") or []:
                 if (
                     isinstance(domain, dict)
