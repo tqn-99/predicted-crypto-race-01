@@ -38,14 +38,28 @@ WIB = timezone(timedelta(hours=7))
 INSTRUMENTS = ("BTC-USD", "ETH-USD", "SOL-USD")
 COINBASE_SPOT = "https://api.coinbase.com/v2/prices/{symbol}/spot"
 
-# Parameter sedikit, beralasan mekanik, tidak ditune ke noise 24 jam.
-MAX_NOTIONAL_FRACTION = 0.05    # v2 akselerasi: 5% ekuitas (audit lawan: gross pemenang 5-90%)
-KILL_DRAWDOWN = 0.01            # drawdown split -1% -> flat sisa split
+# v4 (tim khusus 22 Des 22:05 WIB, subset skill GitHub diekstrak sendiri,
+# repo eksternal tidak diinstall): regime ketat VWAP4j+SMA20>50, basket
+# aset lolos regime, trailing stop, vol-target sizing. Backtest OOS quant:
+# rolling24j median ~0,000% pos 18/37 fills med 10 vs v3 -0,155% pos 3/37.
+# Analis saingan: target profit total >= +$50, pola pemenang basket+lock.
+# Risk: sizing maks 7,5%, stop bertingkat, fee 0,1%/kaki membunuh churn.
+MAX_NOTIONAL_FRACTION = 0.075   # total basket maks 7,5% ekuitas, tanpa leverage
+MIN_NOTIONAL_FRACTION = 0.05    # lantai vol-target basket
+MICRO_NOTIONAL_FRACTION = 0.015 # basket mikro gerbang fills bila tertinggal
+KILL_DRAWDOWN = 0.01            # guard ruin -1% split
+SOFT_DRAWDOWN = 0.0006          # -0,06% split: sizing separuh
+HARD_DRAWDOWN = 0.0010          # -0,10% split: flat sisa split
+PROFIT_LOCK = 0.0004            # +0,04% split + fills>=10: kunci, flat sisa split
 EMA_FAST_ALPHA = 0.5
 EMA_SLOW_ALPHA = 0.15
-MIN_MOMENTUM = 0.0002           # v2: ambang 0,02% (backtest race fills 24, ret +0,011% @1,5%)
-MAX_HOLD_CYCLES = 2             # tutup posisi agar fills tercapai
-RISK_OFF_MINUTES = 30           # flat menjelang batas split/deadline
+MIN_MOMENTUM = 0.0002           # ambang momentum EMA 0,02%
+MAX_HOLD_CYCLES = 8             # hold maks 8 siklus 15 mnt (plateau OOS)
+TRAILING_STOP = 0.0025          # trailing 0,25% dari peak sejak entry/adopsi
+COOLDOWN_MINUTES = 60           # jeda antar ronde basket, anti churn fee
+MAX_ROUNDS_PER_SPLIT = 3
+RISK_OFF_MINUTES = 30           # hanya pra-deadline bila target profit tercapai
+TARGET_TOTAL_RETURN = 0.000391  # ~MPPM final 0,05 (risk)
 
 WINDOW_START = datetime(2026, 12, 22, 19, 0, tzinfo=WIB)
 SPLIT_BOUNDARY = datetime(2026, 12, 23, 7, 0, tzinfo=WIB)
@@ -90,6 +104,11 @@ class Bot:
             "open_symbol": None,
             "open_qty": 0.0,
             "hold_cycles": 0,
+            # v4, default-merge ke state lama (jangan reset state):
+            "pos_meta": {},            # symbol -> {peak, hold}
+            "rounds_split": {},        # "1"/"2" -> ronde basket terpakai
+            "cooldown_until": None,    # ISO WIB
+            "stop_split": None,        # split kena hard/profit-lock stop
         }
         try:
             with open(self.state_path, "r", encoding="utf-8") as handle:
@@ -283,6 +302,45 @@ class Bot:
                          error=str(error)[:200])
         self._save_state()
 
+    def candles_15m(self, symbol, hours=16):
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=hours)
+        url = (
+            "https://api.exchange.coinbase.com/products/" + symbol
+            + "/candles?granularity=900&start="
+            + start.strftime("%Y-%m-%dT%H:%M:%SZ") + "&end="
+            + end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        return sorted(self._request_json("GET", url))
+
+    def regime_and_vol(self, symbol, price):
+        """Regime ketat v4: harga > VWAP 4 jam dan SMA20 > SMA50 (15m).
+        Kembalikan (lolos, vol15m). Gagal data = tidak lolos (konservatif)."""
+        try:
+            candles = self.candles_15m(symbol)
+            closes = [float(c[4]) for c in candles]
+            if len(closes) < 50:
+                return False, 0.0030
+            last16 = candles[-16:]
+            tpv = sum(
+                ((float(c[2]) + float(c[1]) + float(c[4])) / 3.0)
+                * float(c[5]) for c in last16
+            )
+            vol_sum = sum(float(c[5]) for c in last16)
+            vwap = tpv / vol_sum if vol_sum > 0 else price
+            sma20 = sum(closes[-20:]) / 20.0
+            sma50 = sum(closes[-50:]) / 50.0
+            rets = [
+                closes[i] / closes[i - 1] - 1.0
+                for i in range(len(closes) - 15, len(closes))
+            ]
+            mean = sum(rets) / len(rets)
+            var = sum((r - mean) ** 2 for r in rets) / len(rets)
+            return (price > vwap and sma20 > sma50), (var ** 0.5 or 0.0030)
+        except Exception as error:
+            self.log("regime_gagal", symbol=symbol, error=str(error)[:200])
+            return False, 0.0030
+
     # -- satu siklus -----------------------------------------------------------
     def run_cycle(self):
         moment = now_wib()
@@ -313,11 +371,37 @@ class Bot:
         if moment < WINDOW_START:
             self.log("idle", reason="sebelum jendela buka")
             return
-        if in_risk_off(moment):
-            if positions:
-                self.flatten(positions, "risk_off_split_deadline")
+        fills = int(self.state.get("fills", 0))
+        total_return = (equity - 100000.0) / 100000.0
+        # Pra-deadline: flat hanya bila target profit tercapai (asuransi);
+        # di bawah target posisi ter-mark adalah opsi varians tanpa fee jual.
+        # Pra-split TIDAK flat paksa (mark-to-market, hemat fee roundtrip).
+        if DEADLINE - timedelta(minutes=RISK_OFF_MINUTES) <= moment < DEADLINE:
+            if positions and total_return >= TARGET_TOTAL_RETURN:
+                self.flatten(positions, "profit_lock_pra_deadline")
+                self.state["pos_meta"] = {}
+                self._save_state()
             else:
-                self.log("idle", reason="risk_off_flat")
+                self.log("idle", reason="pra_deadline_hold_mark",
+                         total_return=round(total_return, 6))
+            return
+        # Stop bertingkat risk: hard -0,10% / profit-lock +0,04% (fills aman)
+        stop_reason = None
+        if drawdown <= -HARD_DRAWDOWN:
+            stop_reason = "hard_stop_split"
+        elif drawdown >= PROFIT_LOCK and fills >= 10:
+            stop_reason = "profit_lock_split"
+        if stop_reason or self.state.get("stop_split") == current_split:
+            if stop_reason:
+                self.state["stop_split"] = current_split
+                self._save_state()
+            if positions:
+                self.flatten(positions, stop_reason or "stop_split_aktif")
+                self.state["pos_meta"] = {}
+                self._save_state()
+            else:
+                self.log("idle", reason="stop_split_flat",
+                         drawdown=round(drawdown, 6))
             return
         if drawdown <= -KILL_DRAWDOWN:
             self.state["kill_split"] = current_split
@@ -326,48 +410,108 @@ class Bot:
                 self.flatten(positions, "kill_switch_drawdown")
             self.log("kill_switch", split=current_split)
             return
-        if self.state.get("kill_split") == current_split:
-            if positions:
-                self.flatten(positions, "kill_switch_aktif")
-            else:
-                self.log("idle", reason="kill_switch_aktif_flat")
-            return
 
         if positions:
-            # Maks 1 posisi: pegang sebentar, tutup saat momentum berbalik
-            # atau batas hold tercapai (membantu target >=10 fills tanpa
-            # overtrading; interval siklus yang mengatur tempo).
-            self.state["hold_cycles"] = int(
-                self.state.get("hold_cycles", 0)
-            ) + 1
-            held = positions[0]
-            held_momentum = momentum.get(held["symbol"], 0.0)
+            # Basket v4: trailing 0,25% / hold maks 8 per posisi. Posisi
+            # warisan v3 diadopsi: peak = harga adopsi, hold dari state lama.
+            meta = self.state.setdefault("pos_meta", {})
+            exits = []
+            for held in positions:
+                symbol = held["symbol"]
+                entry_meta = meta.get(symbol)
+                if not entry_meta:
+                    entry_meta = {
+                        "peak": prices[symbol],
+                        "hold": int(self.state.get("hold_cycles", 0)),
+                    }
+                entry_meta["peak"] = max(
+                    float(entry_meta["peak"]), prices[symbol]
+                )
+                entry_meta["hold"] = int(entry_meta.get("hold", 0)) + 1
+                meta[symbol] = entry_meta
+                trail = (
+                    (entry_meta["peak"] - prices[symbol])
+                    / entry_meta["peak"]
+                )
+                if trail >= TRAILING_STOP or entry_meta["hold"] >= MAX_HOLD_CYCLES:
+                    exits.append(held)
             self._save_state()
-            if (
-                held_momentum <= 0
-                or self.state["hold_cycles"] >= MAX_HOLD_CYCLES
-            ):
-                self.flatten(positions, "momentum_berbalik_atau_hold")
+            if exits:
+                self.flatten(exits, "trailing_atau_hold_v4")
+                for held in exits:
+                    meta.pop(held["symbol"], None)
+                if len(exits) >= len(positions):
+                    self.state["cooldown_until"] = (
+                        moment + timedelta(minutes=COOLDOWN_MINUTES)
+                    ).isoformat()
+                self._save_state()
             else:
-                self.log("hold", symbol=held["symbol"],
-                         hold_cycles=self.state["hold_cycles"])
+                self.log("hold", symbols=[h["symbol"] for h in positions],
+                         meta=meta)
             return
 
-        best = max(INSTRUMENTS, key=lambda s: momentum[s])
-        if momentum[best] < MIN_MOMENTUM:
-            self.log("idle", reason="tanpa_sinyal", best=best,
-                     momentum=round(momentum[best], 6))
+        # Entry basket: semua aset lolos regime ketat + momentum.
+        cooldown_until = self.state.get("cooldown_until")
+        if cooldown_until and moment < datetime.fromisoformat(cooldown_until):
+            # Pengecualian gerbang fills: split 2 sore, fills <10, cooldown
+            # dipersingkat agar gerbang tidak gagal karena jeda.
+            gate_urgent = (
+                current_split == 2 and fills < 10
+                and moment >= DEADLINE - timedelta(hours=6)
+            )
+            if not gate_urgent:
+                self.log("idle", reason="cooldown", until=cooldown_until)
+                return
+        rounds = self.state.setdefault("rounds_split", {})
+        if int(rounds.get(str(current_split), 0)) >= MAX_ROUNDS_PER_SPLIT:
+            self.log("idle", reason="ronde_split_habis", split=current_split)
             return
-        notional = equity * MAX_NOTIONAL_FRACTION
-        qty = round(notional / prices[best], 8)
-        if qty <= 0:
-            self.log("idle", reason="qty_nol", best=best)
+        candidates = []
+        vols = []
+        for symbol in INSTRUMENTS:
+            if momentum[symbol] < MIN_MOMENTUM:
+                continue
+            ok, vol = self.regime_and_vol(symbol, prices[symbol])
+            if ok:
+                candidates.append(symbol)
+                vols.append(vol)
+        gate_urgent = (
+            current_split == 2 and fills < 10
+            and moment >= DEADLINE - timedelta(hours=6)
+        )
+        if not candidates and gate_urgent:
+            # Gerbang fills mendesak: basket mikro aset momentum terbaik,
+            # notional kecil agar fee tidak memakan target profit.
+            candidates = [max(INSTRUMENTS, key=lambda s: momentum[s])]
+            vols = [0.0030]
+            total_fraction = MICRO_NOTIONAL_FRACTION
+        elif not candidates:
+            self.log("idle", reason="tanpa_regime",
+                     momentum={k: round(v, 6) for k, v in momentum.items()})
             return
-        self.place_order(best, "buy", qty)
-        self.state["open_symbol"] = best
-        self.state["open_qty"] = qty
+        else:
+            avg_vol = sum(vols) / len(vols)
+            total_fraction = max(
+                MIN_NOTIONAL_FRACTION,
+                min(MAX_NOTIONAL_FRACTION, 0.05 * (0.0030 / avg_vol)),
+            )
+            if drawdown <= -SOFT_DRAWDOWN:
+                total_fraction *= 0.5
+        per_symbol = equity * total_fraction / len(candidates)
+        meta = self.state.setdefault("pos_meta", {})
+        for symbol in candidates:
+            qty = round(per_symbol / prices[symbol], 8)
+            if qty <= 0:
+                continue
+            self.place_order(symbol, "buy", qty)
+            meta[symbol] = {"peak": prices[symbol], "hold": 0}
+        rounds[str(current_split)] = int(rounds.get(str(current_split), 0)) + 1
+        self.state["open_symbol"] = candidates[0]
         self.state["hold_cycles"] = 0
         self._save_state()
+        self.log("basket_entry", symbols=candidates,
+                 total_fraction=round(total_fraction, 6),
+                 rounds_split=rounds[str(current_split)])
 
 
 def main(argv=None):

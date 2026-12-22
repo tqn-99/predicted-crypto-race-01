@@ -14,19 +14,19 @@ Skor MPPM(gamma=10) menghukum varians dan downside, jadi bot ini
 sengaja konservatif:
 
 - Instrumen hanya BTC-USD, ETH-USD, SOL-USD.
-- Sinyal momentum EMA pendek (fast alpha 0,5 vs slow alpha 0,15) dari
-  harga spot publik Coinbase tanpa API key; parameter sedikit dan
-  tidak ditune ke noise jendela 24 jam.
-- Posisi mikro: notional per order maksimal 1,5% ekuitas paper,
-  maksimal satu posisi terbuka.
+- Sinyal v4: momentum EMA pendek (fast alpha 0,5 vs slow alpha 0,15,
+  ambang 0,02%) plus regime ketat harga di atas VWAP 4 jam dan
+  SMA20 > SMA50 pada candle 15 menit Coinbase publik tanpa API key.
+- Basket aset yang lolos regime, total notional vol-target 5-7,5%
+  ekuitas paper, tanpa leverage; jeda 60 menit antar ronde dan
+  maksimal 3 ronde basket per split untuk menahan churn fee.
 - Semua order bot bertag `mf1.<commit8>.<n>` dengan penghitung `n`
   persisten di state file lokal (restart-safe).
-- Kill-switch: drawdown split mencapai -1% berarti flat dan berhenti
-  trading sisa split itu.
-- Flat/risk-off 30 menit menjelang batas split 07:00 WIB dan deadline
-  23 Desember 2026 19:00 WIB.
-- Posisi ditutup saat momentum berbalik atau setelah dua siklus,
-  membantu target minimal 10 fills tanpa overtrading.
+- Exit trailing stop 0,25% dari peak atau hold maksimal 8 siklus.
+- Stop bertingkat per split: -0,06% sizing separuh, -0,10% flat sisa
+  split, profit-lock +0,04% bila gerbang fills aman, kill-switch
+  ruin -1%. Posisi dibawa melewati batas split (mark-to-market);
+  flat pra-deadline hanya bila target profit tercapai.
 
 Tidak ada klaim keuntungan: ini strategi konservatif untuk menjaga
 MPPM tetap di atas par floor, bukan janji return.
@@ -48,7 +48,7 @@ Konfigurasi hanya lewat environment; jangan commit secret apa pun:
 CT_API_KEY=... COMMIT8=<8 karakter commit final> \
 BOT_STATE=/path/di/luar/repo/bot-state.json \
 BOT_LOG=/path/di/luar/repo/bot.log \
-BOT_INTERVAL_SEC=1800 \
+BOT_INTERVAL_SEC=900 \
 python3 bot.py          # loop; tambah --once untuk satu siklus
 ```
 
